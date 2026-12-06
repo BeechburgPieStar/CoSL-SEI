@@ -43,8 +43,7 @@ pip install torch numpy
 
 The preprocessed dataset and pretrained checkpoints are shared via Baidu Netdisk:
 
-- **Link:** `<link>`
-- **Code:** `<code>`
+- **Link:** https://pan.baidu.com/s/1EXLfE299x72oN7pKA_XG3A passwd: ubvs
 
 After downloading, place the files so the directory layout matches the loader.
 
