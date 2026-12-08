@@ -7,6 +7,8 @@ import argparse
 import numpy as np
 import torch
 import torch.nn as nn
+from collections import defaultdict
+
 from torch.utils.data import TensorDataset, DataLoader
 
 from utils.load_data import load_single_dataset
@@ -14,6 +16,7 @@ from utils.model import build_model
 
 EPS = 1e-12
 PROTOCOLS = {"a": ([1], [2, 3, 4]), "b": ([1, 2], [3, 4]), "c": ([1, 2, 3], [4])}
+PROTOCOL_NAMES = {"a": "P1", "b": "P2", "c": "P3"}
 
 
 def get_args():
@@ -56,7 +59,7 @@ def get_args():
     p.add_argument("--min_lr", type=float, default=1e-6)
     p.add_argument("--seed", type=int, default=0)
 
-    # Fusion
+    # Fusion (same-day grouping)
     p.add_argument("--min_collab_rx", type=int, default=2)
     p.add_argument("--collab_trials", type=int, default=50)
 
@@ -101,16 +104,20 @@ def make_tag(args):
             f"_do{args.dropout}_tx{args.tx_num}_{args.is_eq}")
 
 
-def make_ckpt_path(args):
-    # e.g. weights/dep1_p16_f4_d1_sd0/specformer_flt4_sd0_..._equalized.pt
+def make_subdir(args):
     flt = f"f{args.n_filters}" if args.use_filter else "fOff"
     days = "".join(str(d) for d in args.date_pretrain)
-    subdir = f"dep{args.depth}_p{args.patch}_{flt}_d{days}_sd{args.seed}"
-    return os.path.join(args.weights_root, subdir, f"{make_tag(args)}.pt")
+    return f"dep{args.depth}_p{args.patch}_{flt}_d{days}_sd{args.seed}"
+
+
+def make_ckpt_path(args):
+    # e.g. weights/dep1_p16_f4_d1_sd0/specformer_flt4_sd0_..._equalized.pt
+    return os.path.join(args.weights_root, make_subdir(args), f"{make_tag(args)}.pt")
 
 
 def build_dataset(args, date_indices):
-    xs, ys, rs, loaded, skipped = [], [], [], [], []
+    """Returns X (N, 2, L), Y (transmitter), R (receiver) and D (acquisition day)."""
+    xs, ys, rs, ds, loaded, skipped = [], [], [], [], [], []
     for rx in args.rx_indices:
         for d in date_indices:
             try:
@@ -126,12 +133,14 @@ def build_dataset(args, date_indices):
             xs.append(x.astype(np.float32))
             ys.append(y.astype(np.int64))
             rs.append(np.full(len(y), rx, dtype=np.int64))
+            ds.append(np.full(len(y), d, dtype=np.int64))
             loaded.append((rx, d))
     print(f"[data] days={list(date_indices)} loaded {len(loaded)} (rx, day) pairs, "
           f"skipped {len(skipped)}")
     if not xs:
         raise RuntimeError("No usable data; check path / is_eq / rx_indices / dates.")
-    return np.concatenate(xs, 0), np.concatenate(ys, 0), np.concatenate(rs, 0)
+    return (np.concatenate(xs, 0), np.concatenate(ys, 0), np.concatenate(rs, 0),
+            np.concatenate(ds, 0))
 
 
 def random_split(n, val_ratio, seed):
@@ -200,9 +209,15 @@ def predict_probs(model, X, args):
     return np.concatenate(out, 0)
 
 
-def run_train(args, model, ckpt):
-    X, Y, _ = build_dataset(args, args.date_pretrain)
+def source_val_loader(args):
+    """The held-out 30% of the source-day samples, i.e., the split used for early stopping."""
+    X, Y, _, _ = build_dataset(args, args.date_pretrain)
     tr, va = random_split(len(X), args.val_ratio, args.seed)
+    return X, Y, tr, va
+
+
+def run_train(args, model, ckpt):
+    X, Y, tr, va = source_val_loader(args)
     train_loader = make_loader(X[tr], Y[tr], args, shuffle=True, drop_last=True)
     val_loader = make_loader(X[va], Y[va], args, shuffle=False) if len(va) > 0 else None
 
@@ -239,6 +254,9 @@ def run_train(args, model, ckpt):
     print(f"[save] {ckpt}")
 
 
+# =============================================================================
+# Multi-receiver collaborative decision (same-day grouping)
+# =============================================================================
 # hard: majority vote, soft: arithmetic mean, geo: geometric mean (mean log-probability)
 FUSION_MODES = ("hard", "soft", "geo")
 
@@ -253,37 +271,72 @@ def fuse_predict(P, mode):
     raise ValueError(mode)
 
 
-def collab_groups(Y, R, args):
-    # Re-seeded on every call, so all fusion modes are scored on identical groups.
+def build_pools(Y, R, D, min_rx):
+    """pools[c] = list over target days of [sample indices of c at receiver r on that day, ...].
+
+    Days on which c is observed by fewer than min_rx receivers are skipped. Transmitters,
+    days and receivers are in ascending order and indices are ascending within each list.
+    """
+    keys, inv = np.unique(np.stack([Y, D, R], 1), axis=0, return_inverse=True)
+    inv = inv.reshape(-1)
+    order = np.argsort(inv, kind="stable")
+    bounds = np.searchsorted(inv[order], np.arange(len(keys) + 1))
+    by_day = defaultdict(lambda: defaultdict(list))
+    for k, (c, d, _) in enumerate(keys):
+        by_day[int(c)][int(d)].append(order[bounds[k]:bounds[k + 1]])
+    return {c: [rx for _, rx in sorted(days.items()) if len(rx) >= min_rx]
+            for c, days in sorted(by_day.items())}
+
+
+def collab_groups(Y, R, D, args, n_rx=None):
+    """Fusion groups of one transmitter observed on the SAME target day.
+
+    For each transmitter c, every group first draws one target day d (uniformly among the
+    days on which c is observed by at least min_collab_rx receivers), then, if n_rx is given
+    and smaller than the number of receivers that observed c on day d, a random subset of
+    n_rx of these receivers, and finally one observation of c from every selected receiver.
+    With n_rx = None (or n_rx >= available receivers) all receivers of that day are used.
+    The generator is re-seeded on every call, so all settings use reproducible groups.
+    """
     rng = np.random.default_rng(args.seed)
-    rxs = np.unique(R)
-    for c in np.unique(Y):
-        per_rx = [np.where((Y == c) & (R == r))[0] for r in rxs]
-        per_rx = [idx for idx in per_rx if len(idx) > 0]
-        if len(per_rx) < args.min_collab_rx:
+    for c, pools in build_pools(Y, R, D, args.min_collab_rx).items():
+        if not pools:
             continue
         for _ in range(args.collab_trials):
+            per_rx = pools[int(rng.integers(len(pools)))]
+            if n_rx is not None and n_rx < len(per_rx):
+                sel = np.sort(rng.choice(len(per_rx), n_rx, replace=False))
+                per_rx = [per_rx[i] for i in sel]
             yield c, np.array([int(rng.choice(idx)) for idx in per_rx])
 
 
-def collaborative_eval(probs, Y, R, args, mode):
-    correct = total = 0
-    for c, grp in collab_groups(Y, R, args):
-        correct += int(fuse_predict(probs[grp], mode) == c)
+def collaborative_eval(probs, Y, R, D, args, n_rx=None):
+    """Accuracy of the three fusion rules, all scored on the same groups."""
+    correct = {m: 0 for m in FUSION_MODES}
+    total = 0
+    for c, grp in collab_groups(Y, R, D, args, n_rx):
+        for m in FUSION_MODES:
+            correct[m] += int(fuse_predict(probs[grp], m) == c)
         total += 1
-    return correct / max(total, 1)
+    return {m: correct[m] / max(total, 1) for m in FUSION_MODES}
 
 
 def run_eval(args, model):
-    X, Y, R = build_dataset(args, args.date_test)
+    # source-day validation accuracy (no target-day data involved)
+    Xs, Ys, _, va = source_val_loader(args)
+    val_acc = evaluate(model, make_loader(Xs[va], Ys[va], args, shuffle=False), args.device)
+    del Xs, Ys
+
+    X, Y, R, D = build_dataset(args, args.date_test)
     probs = predict_probs(model, X, args)
     hit = probs.argmax(1) == Y
-    acc_single = np.mean([hit[R == r].mean() for r in np.unique(R)])
+    fused = collaborative_eval(probs, Y, R, D, args)
 
     print(f"\n[result] source days {args.date_pretrain} -> target days {args.date_test}")
-    print(f"    single-Rx (avg) : {acc_single * 100:.2f}")
+    print(f"    val acc (source): {val_acc * 100:.2f}")
+    print(f"    single-Rx (all) : {hit.mean() * 100:.2f}")
     for mode in FUSION_MODES:
-        print(f"    fusion {mode:<4}     : {collaborative_eval(probs, Y, R, args, mode) * 100:.2f}")
+        print(f"    fusion {mode:<4}     : {fused[mode] * 100:.2f}")
 
 
 def main():
